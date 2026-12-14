@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from .util import (EXIT_BAD_INPUT, EXIT_TIMEOUT, ExtractorError, human_size,
                    redact_url, run_cmd)
@@ -58,12 +58,35 @@ def _safe_repo_rel(path: str) -> str:
     return "/".join(parts)
 
 
+def normalize_share_url(url: str) -> tuple[str, str | None]:
+    """Đổi link chia sẻ (Google Drive, Dropbox) thành link tải trực tiếp. Trả (url, tên_dịch_vụ|None)."""
+    p = urlsplit(url)
+    host = (p.hostname or "").lower()
+    if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
+        if "/folders/" in p.path:
+            raise ExtractorError(
+                "Đây là link THƯ MỤC Google Drive. Hãy mở riêng file .mkv → Chia sẻ → copy link của file.",
+                EXIT_BAD_INPUT)
+        m = re.search(r"/file/d/([A-Za-z0-9_-]+)", p.path)
+        fid = m.group(1) if m else (parse_qs(p.query).get("id") or [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{10,}", fid or ""):
+            raise ExtractorError(
+                "Không đọc được ID file trong link Google Drive. Dùng dạng "
+                "https://drive.google.com/file/d/<ID>/view", EXIT_BAD_INPUT)
+        return (f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t",
+                "Google Drive")
+    if host == "dropbox.com" or host.endswith(".dropbox.com"):
+        return urlunsplit((p.scheme, p.netloc, p.path, "dl=1", "")), "Dropbox"
+    return url, None
+
+
 def _url_display_name(url: str) -> str:
     name = unquote(Path(urlsplit(url).path).name)
     return name or "video.mkv"
 
 
-def download_url(url: str, dest: Path, max_bytes: int, timeout: int, allow_http: bool = False) -> int:
+def download_url(url: str, dest: Path, max_bytes: int, timeout: int, allow_http: bool = False,
+                 info: dict | None = None) -> int:
     """Tải 1 lần, streaming, có giới hạn dung lượng + timeout. Trả số byte đã tải."""
     parts = urlsplit(url)
     if parts.scheme != "https" and not (allow_http and parts.scheme == "http"):
@@ -75,6 +98,13 @@ def download_url(url: str, dest: Path, max_bytes: int, timeout: int, allow_http:
         written = 0
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
+                if resp.headers.get_content_type() == "text/html":
+                    raise ExtractorError(
+                        "Server trả về một trang web chứ không phải file video. Với Google Drive/Dropbox: "
+                        "đặt chia sẻ 'Bất kỳ ai có đường liên kết' (Anyone with the link) rồi thử lại; "
+                        "file bị Drive khóa vì quá nhiều lượt tải cũng cho kết quả này.", EXIT_BAD_INPUT)
+                if info is not None:
+                    info["filename"] = resp.headers.get_filename()
                 length = resp.headers.get("Content-Length")
                 if length and length.isdigit() and int(length) > max_bytes:
                     raise ExtractorError(
@@ -193,12 +223,18 @@ def resolve_source(source: str, workdir: Path, max_bytes: int, timeout: int,
     parts = urlsplit(value)
     if parts.scheme != "https" and not allow_http:
         raise ExtractorError("Chỉ chấp nhận link HTTPS.", EXIT_BAD_INPUT)
-    name = _url_display_name(value)
-    if not need_local:  # chế độ "list": ffprobe đọc thẳng qua HTTP, chỉ tải phần header
-        return Source("url", name, None, url=value, log_ref=redact_url(value))
+    value, service = normalize_share_url(value)
+    name = _url_display_name(value) if service is None else "video.mkv"
+    log_ref = redact_url(value) if service is None else f"{service} (link chia sẻ)"
+    if not need_local and service is None:  # "list": ffprobe đọc thẳng qua HTTP, chỉ tải phần header
+        return Source("url", name, None, url=value, log_ref=log_ref)
+    # Link Drive/Dropbox cần tải về hẳn (có chuyển hướng/cookie nên ffprobe không đọc trực tiếp được)
     dest = workdir / "download" / "input.mkv"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Đang tải {redact_url(value)} ...", flush=True)
-    size = download_url(value, dest, max_bytes, timeout, allow_http=allow_http)
+    print(f"Đang tải {log_ref} ...", flush=True)
+    meta: dict = {}
+    size = download_url(value, dest, max_bytes, timeout, allow_http=allow_http, info=meta)
+    if meta.get("filename"):
+        name = Path(meta["filename"]).name or name
     print(f"Đã tải {human_size(size)}.", flush=True)
-    return Source("url", name, dest, log_ref=redact_url(value), downloaded=True)
+    return Source("url", name, dest, log_ref=log_ref, downloaded=True)
