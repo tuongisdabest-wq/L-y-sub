@@ -1,0 +1,87 @@
+name: Convert AAC + Viet sub
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Link Google Drive / https | release:TAG/phim.mkv | đường dẫn trong repo"
+        required: true
+        type: string
+      subtitle:
+        description: "File sub trong repo"
+        required: true
+        type: string
+        default: subs/handmaiden_vi_v2.srt
+      burn:
+        description: "Ghi cứng sub vào hình (chậm, phải encode lại video)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    # chỉ chạy trên repo private để phim không bị công khai
+    if: github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            mkvsub
+            subs
+          sparse-checkout-cone-mode: false
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Download video
+        env:
+          SRC: ${{ inputs.source }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from mkvsub.fetch import resolve_source
+          src = resolve_source(os.environ["SRC"], Path("work"), 4096 * 1024 * 1024, 3000)
+          os.symlink(src.path.resolve(), "input.mkv")
+          PY
+
+      - name: Convert
+        env:
+          SUB: ${{ inputs.subtitle }}
+          BURN: ${{ inputs.burn }}
+        run: |
+          test -f "$SUB" || { echo "::error::Không thấy file sub: $SUB"; exit 1; }
+          cp -- "$SUB" sub.srt
+          AUDIO="-c:a aac -ac 2 -b:a 192k"
+          if [ "$BURN" = "true" ]; then
+            ffmpeg -nostdin -i input.mkv -map 0:V:0 -map 0:a:0 \
+              -vf "subtitles=sub.srt:force_style='FontName=DejaVu Sans'" \
+              -c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p \
+              $AUDIO -movflags +faststart phim_vi.mp4
+          else
+            ffmpeg -nostdin -i input.mkv -i sub.srt -map 0:V:0 -map 0:a:0 -map 1:0 \
+              -c:v copy $AUDIO -c:s mov_text \
+              -metadata:s:s:0 language=vie -disposition:s:0 default \
+              -movflags +faststart phim_vi.mp4
+          fi
+          ls -lh phim_vi.mp4
+
+      - name: Publish to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(stat -c%s phim_vi.mp4)" -ge 2147483648 ]; then
+            echo "::error::File lớn hơn 2 GiB, Release không nhận."; exit 1
+          fi
+          gh release create "video-${{ github.run_id }}-${{ github.run_attempt }}" \
+            phim_vi.mp4 sub.srt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Video AAC + sub Việt #${{ github.run_number }}" --notes "Tải ở mục Assets."
