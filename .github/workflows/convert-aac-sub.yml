@@ -3,10 +3,6 @@ name: Convert AAC + Viet sub
 on:
   workflow_dispatch:
     inputs:
-      source:
-        description: "Link Google Drive / https | release:TAG/phim.mkv | đường dẫn trong repo"
-        required: true
-        type: string
       subtitle:
         description: "File sub trong repo"
         required: true
@@ -23,8 +19,7 @@ permissions:
 
 jobs:
   convert:
-    # chỉ chạy trên repo private để phim không bị công khai
-    if: github.event.repository.private
+    # Link phim và mật khẩu lấy từ Secrets; kết quả được mã hoá nên repo public cũng không lộ phim
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -35,14 +30,22 @@ jobs:
             subs
           sparse-checkout-cone-mode: false
 
+      - name: Check secrets
+        env:
+          SRC: ${{ secrets.DRIVE_URL }}
+          ZIP_PASS: ${{ secrets.ZIP_PASS }}
+        run: |
+          [ -n "$SRC" ] || { echo "::error::Chưa tạo secret DRIVE_URL"; exit 1; }
+          [ "${#ZIP_PASS}" -ge 12 ] || { echo "::error::Secret ZIP_PASS phải từ 12 ký tự"; exit 1; }
+
       - name: Install FFmpeg
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core p7zip-full
 
       - name: Download video
         env:
-          SRC: ${{ inputs.source }}
+          SRC: ${{ secrets.DRIVE_URL }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
@@ -74,14 +77,19 @@ jobs:
           fi
           ls -lh phim_vi.mp4
 
+      - name: Encrypt
+        env:
+          ZIP_PASS: ${{ secrets.ZIP_PASS }}
+        run: |
+          7z a -t7z -mx=0 -mhe=on -p"$ZIP_PASS" phim_vi.7z phim_vi.mp4 sub.srt > /dev/null
+          if [ "$(stat -c%s phim_vi.7z)" -ge 2147483648 ]; then
+            echo "::error::File lớn hơn 2 GiB, Release không nhận."; exit 1
+          fi
+
       - name: Publish to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$(stat -c%s phim_vi.mp4)" -ge 2147483648 ]; then
-            echo "::error::File lớn hơn 2 GiB, Release không nhận."; exit 1
-          fi
-          gh release create "video-${{ github.run_id }}-${{ github.run_attempt }}" \
-            phim_vi.mp4 sub.srt \
+          gh release create "video-${{ github.run_id }}-${{ github.run_attempt }}" phim_vi.7z \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Video AAC + sub Việt #${{ github.run_number }}" --notes "Tải ở mục Assets."
+            --title "Video #${{ github.run_number }}" --notes "File có mật khẩu."
