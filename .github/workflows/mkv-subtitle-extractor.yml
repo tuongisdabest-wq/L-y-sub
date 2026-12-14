@@ -44,14 +44,20 @@ on:
         type: choice
         default: "3"
         options: ["1", "3", "7"]
+      publish_to:
+        description: "Nơi trả kết quả: release (khuyên dùng, không tốn dung lượng Artifact) | artifact | both"
+        required: true
+        type: choice
+        default: release
+        options: [release, artifact, both]
       raw_artifact:
-        description: "Upload thêm thư mục chưa nén (tiện tải từng file trên điện thoại)"
+        description: "Chỉ áp dụng khi publish_to có artifact: upload thêm thư mục chưa nén"
         required: false
         type: boolean
         default: false
 
 permissions:
-  contents: read
+  contents: write   # cần để tạo Release chứa file ZIP kết quả
 
 jobs:
   extract:
@@ -91,8 +97,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m mkvsub run
 
+      - name: Publish ZIP to GitHub Release
+        if: always() && steps.run.outputs.zip_path != '' && inputs.publish_to != 'artifact'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_PATH: ${{ steps.run.outputs.zip_path }}
+          TAG: subtitles-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          url=$(gh release create "$TAG" "$ZIP_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Subtitles $TAG" \
+            --notes "Kết quả trích xuất phụ đề từ lần chạy workflow #$GITHUB_RUN_ID. Tải file ZIP ở mục Assets.")
+          echo "Release: $url"
+          {
+            echo ""
+            echo "### 📦 Kết quả trên Release"
+            echo ""
+            echo "$url"
+            echo ""
+            echo "Mở link, tải file ZIP ở mục **Assets**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload ZIP artifact
-        if: always() && steps.run.outputs.zip_path != ''
+        if: always() && steps.run.outputs.zip_path != '' && inputs.publish_to != 'release'
         uses: actions/upload-artifact@v4
         with:
           name: subtitles-${{ github.run_id }}-${{ github.run_attempt }}
@@ -102,7 +131,7 @@ jobs:
           overwrite: false
 
       - name: Upload unzipped files (optional)
-        if: always() && inputs.raw_artifact && steps.run.outputs.zip_path != ''
+        if: always() && inputs.raw_artifact && inputs.publish_to != 'release' && steps.run.outputs.zip_path != ''
         uses: actions/upload-artifact@v4
         with:
           name: subtitles-files-${{ github.run_id }}-${{ github.run_attempt }}
